@@ -120,6 +120,12 @@ together.
 
 ## Config and lifecycle
 
+- Process checkpoints release a drained worker's external registrations before
+  freeing shared pages. Keep mappings stable, synchronize other mapped workers
+  through the supplied barrier, and restore registration before reporting ready.
+- A spec must reject checkpoint capture when any configured tier lacks lifecycle
+  support; ordinary shutdown support does not establish checkpoint safety.
+
 - A default must be justified; add an env var or CLI flag only when automatic
   selection is insufficient. Validate configuration at startup and fail fast.
 - Construct fully before use; inject dependencies through the constructor, not

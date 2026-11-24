@@ -91,6 +91,12 @@ Native offload core
 
 ## Maintaining this map
 
+Process checkpoint preparation runs after request and transfer drains. The
+connector asks the spec whether capture is supported, then delegates host-region
+release/reinitialization to the worker. The CPU worker unregisters its region,
+joins the supplied peer barrier, and discards pages while retaining addresses.
+Secondary tiers remain unsupported until their transport lifecycle is implemented.
+
 Update it in the same PR that adds, removes, or moves a role or boundary. Use
 symbol names, not line numbers, so renames and line drift do not make the map
 wrong. Boundary violations already in the tree are debt, not precedent. This map

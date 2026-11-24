@@ -220,6 +220,33 @@ def test_kv_connectors_opt_in_to_process_checkpoints(
     assert connector_cls.supports_checkpoint(config) == supported
 
 
+@pytest.mark.parametrize(
+    "extra_config,supported",
+    [
+        (None, True),
+        ({"spec_name": "TieringOffloadingSpec"}, True),
+        (
+            {
+                "spec_name": "TieringOffloadingSpec",
+                "secondary_tiers": [{"type": "fs", "root_dir": "/tmp/kv"}],
+            },
+            False,
+        ),
+    ],
+)
+def test_offloading_connector_opts_in_to_process_checkpoints(extra_config, supported):
+    """The CPU tier is released for a process checkpoint, alone or as the tiering
+    spec's primary tier. Secondary tiers keep transfers and connections a
+    checkpoint cannot carry."""
+    config = _build_config(
+        kv_connector="OffloadingConnector",
+        kv_connector_extra_config=extra_config,
+        enable_sleep_mode=True,
+    )
+    connector_cls = KVConnectorFactory.get_connector_class(config.kv_transfer_config)
+    assert connector_cls.supports_checkpoint(config) == supported
+
+
 def test_mooncake_store_supports_sleep_with_explicit_rdma(monkeypatch, tmp_path):
     """Disabling auto-discovery keeps explicit RDMA despite NVLink overrides."""
     monkeypatch.setitem(sys.modules, "mooncake", None)

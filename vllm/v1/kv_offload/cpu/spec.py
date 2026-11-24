@@ -288,6 +288,11 @@ class CPUOffloadingSpec(OffloadingSpec):
         parallel = self.config.parallel
         return parallel.rank % parallel.local_world_size, parallel.local_world_size
 
+    @classmethod
+    @override
+    def supports_checkpoint(cls, extra_config: dict[str, Any]) -> bool:
+        return True
+
     def create_worker(self, kv_caches: CanonicalKVCaches) -> CPUOffloadingWorker:
         runtime = self._runtime
         mmap_region: SharedOffloadRegion | None = None
@@ -339,6 +344,7 @@ class CPUOffloadingSpec(OffloadingSpec):
                 prefault_shard=prefault_shard,
                 pin_pace=self.async_init_pin_pace,
                 runtime=runtime,
+                barrier=_all_workers_barrier if self.replicated_layout else None,
             )
         except Exception:
             if mmap_region is not None:

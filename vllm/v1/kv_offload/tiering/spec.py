@@ -73,7 +73,7 @@ from vllm.v1.kv_offload.cpu.shared_offload_region import (
     REGION_SEGMENTS,
     SharedOffloadRegion,
 )
-from vllm.v1.kv_offload.cpu.spec import CPUOffloadingSpec
+from vllm.v1.kv_offload.cpu.spec import CPUOffloadingSpec, _all_workers_barrier
 from vllm.v1.kv_offload.cpu.worker import CPUOffloadingWorker
 from vllm.v1.kv_offload.tiering.base import (
     TIER_LABEL,
@@ -358,6 +358,11 @@ class TieringOffloadingSpec(CPUOffloadingSpec):
 
         return metrics
 
+    @classmethod
+    @override
+    def supports_checkpoint(cls, extra_config: dict[str, Any]) -> bool:
+        return not extra_config.get("secondary_tiers")
+
     def __init__(self, config: OffloadingConfig):
         super().__init__(config)
         # Redeclare for mypy: parent sets this but `--follow-imports skip` hides it
@@ -639,6 +644,7 @@ class TieringOffloadingSpec(CPUOffloadingSpec):
                 prefault_shard=prefault_shard,
                 pin_pace=self.async_init_pin_pace,
                 runtime=runtime,
+                barrier=_all_workers_barrier,
             )
         except Exception:
             worker_mmap.cleanup()
