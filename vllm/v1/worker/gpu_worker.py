@@ -409,6 +409,18 @@ class Worker(WorkerBase):
     def wake_up(self, tags: list[str] | None = None) -> None:
         self.sleep_mode_backend.resume(tags)
         self._sleeping_tags = set() if tags is None else self._sleeping_tags - set(tags)
+        wake_weights = tags is None or "weights" in tags
+        if wake_weights:
+            restored_cpu = 0
+            for module in self.model_runner.model.modules():
+                restore_fn = getattr(module, "restore_cpu_weights", None)
+                if restore_fn is not None:
+                    restored_cpu += restore_fn()
+            if restored_cpu:
+                logger.info(
+                    "Restored %s GiB of CPU-offloaded weight tables.",
+                    format_gib(restored_cpu),
+                )
         wake_kv_cache = tags is None or "kv_cache" in tags
         # Back the extensible KV cache before the connector re-registers it.
         extensible_kv_cache = getattr(self.model_runner, "extensible_kv_cache", None)
@@ -436,6 +448,16 @@ class Worker(WorkerBase):
                 self._discardable_parameters(self.model_runner.model, keep_draft=True),
                 tags=("weights",),
             )
+            freed_cpu = 0
+            for module in self.model_runner.model.modules():
+                release_fn = getattr(module, "release_cpu_weights", None)
+                if release_fn is not None:
+                    freed_cpu += release_fn()
+            if freed_cpu:
+                logger.info(
+                    "Released %s GiB of CPU-offloaded weight tables.",
+                    format_gib(freed_cpu),
+                )
             tags = tuple(tag for tag in tags if tag != "weights")
             if not tags:
                 return
