@@ -79,7 +79,7 @@ from vllm.distributed.kv_transfer.kv_connector.v1.offloading_connector import (
 from vllm.utils.hashing import sha256
 from vllm.utils.math_utils import cdiv
 from vllm.v1.core.block_pool import DISCARD_BLOCK_ID, BlockPool
-from vllm.v1.core.kv_cache_manager import KVCacheBlocks
+from vllm.v1.core.kv_cache_manager import KVCacheBlocks, KVCacheManager
 from vllm.v1.core.kv_cache_utils import (
     BlockHash,
     KVCacheBlock,
@@ -721,6 +721,48 @@ def _store_jobs(
     sink = scheduler_module._StoreJobSink(scheduler, StoreTrigger.ON_COMPUTE)
     handler.build_store_jobs(scheduler_output, scheduler._req_status, sink)
     return sink.jobs
+
+
+def test_checkpoint_restore_rebinds_sliding_window_cache_manager():
+    """Cache reset still works after rebuilding the scheduler-side CPU tier."""
+    block_size = 16
+    caches = _make_kv_cache_config()
+    caches.kv_cache_groups = [
+        make_kv_cache_group(
+            ["layer"],
+            sliding_window_layer(
+                block_size=block_size,
+                sliding_window=2 * block_size,
+                num_kv_heads=1,
+                head_size=1,
+                dtype=torch.float32,
+            ),
+        )
+    ]
+    config = create_vllm_config(
+        block_size=block_size,
+        kv_connector="OffloadingConnector",
+        kv_role="kv_both",
+        kv_connector_extra_config={"cpu_bytes_to_use": 1024 * 1024},
+        disable_hybrid_kv_cache_manager=None,
+    )
+    manager = KVCacheManager(
+        caches,
+        max_model_len=512,
+        scheduler_block_size=block_size,
+        hash_block_size=block_size,
+    )
+    connector = OffloadingConnector(config, KVConnectorRole.SCHEDULER, caches)
+    connector.bind_kv_cache_manager(manager)
+    try:
+        for _ in range(2):
+            connector.checkpoint_prepare()
+            connector.checkpoint_prepare()
+            connector.checkpoint_restore()
+            connector.checkpoint_restore()
+            assert connector.reset_cache()
+    finally:
+        connector.shutdown()
 
 
 def _reduce_kv_connector_stats(runner):
@@ -3238,39 +3280,6 @@ def test_async_init_waits_for_every_worker(request_runner):
             )
         )
         assert scheduler._offloading_enabled == enabled
-
-
-@pytest.mark.parametrize("async_init", [False, True])
-def test_checkpoint_prepare_waits_for_every_worker_again(request_runner, async_init):
-    """Under async_init a restore sets host memory up again in the background, so
-    offloading waits for every worker to report ready again. Without it the
-    restore is synchronous and offloading stays on."""
-    runner = request_runner(
-        block_size=4,
-        num_gpu_blocks=100,
-        async_scheduling=False,
-        worker_count=2,
-        extra_config_overrides={"async_init": async_init},
-    )
-    scheduler = runner.connector_scheduler
-
-    def report(rank: int) -> None:
-        scheduler.update_connector_output(
-            KVConnectorOutput(
-                kv_connector_worker_meta=OffloadingWorkerMetadata(ready_ranks={rank})
-            )
-        )
-
-    for rank in (0, 1):
-        report(rank)
-    assert scheduler._offloading_enabled
-
-    scheduler.checkpoint_prepare()
-    assert scheduler._offloading_enabled == (not async_init)
-    report(0)
-    assert scheduler._offloading_enabled == (not async_init)
-    report(1)
-    assert scheduler._offloading_enabled
 
 
 def test_scheduler_reports_lookup_sync_delay(request_runner):

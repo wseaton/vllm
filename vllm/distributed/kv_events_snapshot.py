@@ -604,6 +604,8 @@ class KVEventSnapshotRecorder:
     def shutdown(self, timeout: float) -> None:
         self._stop.set()
         self._thread.join(timeout=timeout)
+        if self._thread.is_alive():
+            raise RuntimeError("KV snapshot recorder did not stop")
 
     def _run(self) -> None:
         with self._router as router:

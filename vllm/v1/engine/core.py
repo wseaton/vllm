@@ -1059,6 +1059,8 @@ class EngineCore:
                     kv_connector.checkpoint_prepare()
                 self.collective_rpc("checkpoint_prepare")
                 self.collective_rpc("synchronize_device")
+                for publisher in self.scheduler.get_event_publishers():
+                    publisher.checkpoint_prepare()
                 self._checkpoint_state = CheckpointState.PREPARED
         except Exception as e:
             if not preparing:
@@ -2635,6 +2637,11 @@ class EngineCoreProc(EngineCore):
             return "Preparing for a checkpoint requires --enable-sleep-mode"
         if self.model_executor.is_sleeping:
             return "Preparing for a checkpoint requires an awake engine"
+        if not all(
+            publisher.supports_checkpoint
+            for publisher in self.scheduler.get_event_publishers()
+        ):
+            return "Configured event publisher does not support process checkpoints"
         kv_connector = self.scheduler.get_kv_connector()
         if kv_connector is not None and not kv_connector.supports_checkpoint(
             self.vllm_config
@@ -2672,6 +2679,8 @@ class EngineCoreProc(EngineCore):
             self.collective_rpc("checkpoint_restore", args=args)
             if (kv_connector := self.scheduler.get_kv_connector()) is not None:
                 kv_connector.checkpoint_restore()
+            for publisher in self.scheduler.get_event_publishers():
+                publisher.checkpoint_restore()
             self.wake_up(["kv_cache"])
         except Exception as e:
             self._fail_checkpoint(e)

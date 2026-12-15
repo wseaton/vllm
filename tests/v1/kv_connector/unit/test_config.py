@@ -7,15 +7,63 @@ import sys
 
 import pytest
 
+import vllm.platforms
 from vllm.config import (
     CacheConfig,
+    DeviceConfig,
     KVTransferConfig,
     ParallelConfig,
     VllmConfig,
 )
 from vllm.distributed.kv_transfer.kv_connector.factory import KVConnectorFactory
+from vllm.distributed.kv_transfer.kv_connector.v1.offloading_connector import (
+    OffloadingConnector,
+)
 
 pytestmark = pytest.mark.cpu_test
+
+
+def test_direct_fs_offload_does_not_opt_in_to_checkpoints():
+    transfer = KVTransferConfig(
+        kv_connector="OffloadingConnector",
+        kv_role="kv_both",
+        kv_connector_extra_config={"spec_name": "FSOffloadingSpec"},
+    )
+    assert not OffloadingConnector.supports_checkpoint(
+        VllmConfig(kv_transfer_config=transfer, device_config=DeviceConfig("cpu"))
+    )
+
+
+@pytest.mark.parametrize(
+    "extra, native",
+    [
+        ({}, True),
+        ({"spec_name": "TieringOffloadingSpec"}, True),
+        (
+            {
+                "spec_name": "TieringOffloadingSpec",
+                "secondary_tiers": [{"type": "p2p"}],
+            },
+            True,
+        ),
+        (
+            {"spec_name": "TieringOffloadingSpec", "secondary_tiers": [{"type": "fs"}]},
+            False,
+        ),
+    ],
+)
+def test_native_offloading_checkpoint_capability(extra, native):
+    config = VllmConfig(
+        device_config=DeviceConfig("cpu"),
+        kv_transfer_config=KVTransferConfig(
+            kv_connector="OffloadingConnector",
+            kv_role="kv_both",
+            kv_connector_extra_config=extra,
+        ),
+    )
+    assert OffloadingConnector.supports_checkpoint(config) == (
+        native and vllm.platforms.current_platform.is_cuda()
+    )
 
 
 class _StubLMCacheMPConnector:
@@ -215,33 +263,6 @@ def test_kv_connectors_opt_in_to_process_checkpoints(
         kv_connector_extra_config=extra_config,
         enable_sleep_mode=True,
         checkpoint_prepare_on_startup=prepare_on_startup,
-    )
-    connector_cls = KVConnectorFactory.get_connector_class(config.kv_transfer_config)
-    assert connector_cls.supports_checkpoint(config) == supported
-
-
-@pytest.mark.parametrize(
-    "extra_config,supported",
-    [
-        (None, True),
-        ({"spec_name": "TieringOffloadingSpec"}, True),
-        (
-            {
-                "spec_name": "TieringOffloadingSpec",
-                "secondary_tiers": [{"type": "fs", "root_dir": "/tmp/kv"}],
-            },
-            False,
-        ),
-    ],
-)
-def test_offloading_connector_opts_in_to_process_checkpoints(extra_config, supported):
-    """The CPU tier is released for a process checkpoint, alone or as the tiering
-    spec's primary tier. Secondary tiers keep transfers and connections a
-    checkpoint cannot carry."""
-    config = _build_config(
-        kv_connector="OffloadingConnector",
-        kv_connector_extra_config=extra_config,
-        enable_sleep_mode=True,
     )
     connector_cls = KVConnectorFactory.get_connector_class(config.kv_transfer_config)
     assert connector_cls.supports_checkpoint(config) == supported

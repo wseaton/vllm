@@ -16,6 +16,7 @@ from typing import Any
 from uuid import uuid4
 
 import psutil
+import regex as re
 import zmq
 import zmq.asyncio
 from urllib3.util import parse_url
@@ -24,6 +25,34 @@ import vllm.envs as envs
 from vllm.logger import init_logger
 
 logger = init_logger(__name__)
+
+
+def resolve_network_address(value: str) -> str:
+    """Resolve `{ip:interface}` from the current network namespace, without caching."""
+    if "{ip:" not in value:
+        return value
+    addresses = psutil.net_if_addrs()
+
+    def resolve(match: re.Match[str]) -> str:
+        interface = match.group(1)
+        ips = {
+            entry.address
+            for entry in addresses.get(interface, ())
+            if entry.family == socket.AF_INET
+        }
+        if len(ips) != 1:
+            raise ValueError(
+                f"Interface {interface!r} must have exactly one IPv4 address; got {ips}"
+            )
+        address = ipaddress.IPv4Address(ips.pop())
+        if address.is_unspecified or address.is_multicast:
+            raise ValueError(f"Interface {interface!r} has invalid address {address}")
+        return str(address)
+
+    resolved = re.sub(r"\{ip:([A-Za-z0-9_.-]+)\}", resolve, value)
+    if "{ip:" in resolved:
+        raise ValueError(f"Invalid interface address template: {value!r}")
+    return resolved
 
 
 @dataclass(slots=True)

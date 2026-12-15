@@ -24,6 +24,7 @@ from vllm.utils.network_utils import (
     get_ip,
     get_tcp_uri,
     is_valid_ipv6_address,
+    resolve_network_address,
     split_zmq_path,
 )
 from vllm.v1.core.kv_cache_utils import ExternalBlockHash
@@ -321,6 +322,18 @@ class EventPublisher(ABC):
         """Return the publisher's resolved runtime configuration."""
         return self._publisher_config
 
+    supports_checkpoint = False
+
+    def checkpoint_prepare(self) -> None:
+        raise NotImplementedError(
+            "Event publisher does not support process checkpoints"
+        )
+
+    def checkpoint_restore(self) -> None:
+        raise NotImplementedError(
+            "Event publisher does not support process checkpoints"
+        )
+
 
 class NullEventPublisher(EventPublisher):
     """No-op implementation (default when disabled)."""
@@ -330,6 +343,14 @@ class NullEventPublisher(EventPublisher):
 
     def shutdown(self) -> None:
         return
+
+    supports_checkpoint = True
+
+    def checkpoint_prepare(self) -> None:
+        pass
+
+    def checkpoint_restore(self) -> None:
+        pass
 
 
 class ZmqEventPublisher(EventPublisher):
@@ -403,7 +424,13 @@ class ZmqEventPublisher(EventPublisher):
         # ZMQ acks reads only every HWM/2 messages, so the sender can see up to
         # HWM/2 stale messages; 2x lets a full replay plus marker always fit.
         self._replay_hwm = 2 * (buffer_steps + 1)
-        self._socket_setup()
+        try:
+            self._socket_setup()
+        except Exception:
+            for sock in (self._pub, self._replay):
+                if sock is not None:
+                    sock.close(linger=0)
+            raise
         snapshot_endpoint = self.offset_endpoint_port(snapshot_endpoint, self._dp_rank)
         # Keep the caller's config type (KVEventsConfig / ECEventsConfig) but
         # report the DP-offset endpoints consumers actually need to connect to.
@@ -465,6 +492,7 @@ class ZmqEventPublisher(EventPublisher):
 
         # Thread
         self._running = True
+        self._closed = False
         logger.info("Starting ZMQ publisher thread")
 
         self._thread = threading.Thread(
@@ -485,8 +513,13 @@ class ZmqEventPublisher(EventPublisher):
 
     def shutdown(self) -> None:
         """Stop the publisher thread and clean up resources."""
+        if self._closed:
+            return
         self._running = False
-        self._event_queue.put_nowait(None)
+        try:
+            self._event_queue.put(None, timeout=self.SHUTDOWN_TIMEOUT)
+        except queue.Full as exc:
+            raise RuntimeError("KV publisher queue did not drain") from exc
 
         start = time.time()
         pending_items = True
@@ -504,6 +537,8 @@ class ZmqEventPublisher(EventPublisher):
 
         if self._thread.is_alive():
             self._thread.join(timeout=self.SHUTDOWN_TIMEOUT)
+        if self._thread.is_alive():
+            raise RuntimeError("KV publisher thread did not stop")
 
         if self._snapshot_recorder is not None:
             self._snapshot_recorder.shutdown(timeout=self.SHUTDOWN_TIMEOUT)
@@ -521,6 +556,7 @@ class ZmqEventPublisher(EventPublisher):
         if endpoint is not None and endpoint.startswith("ipc://"):
             with contextlib.suppress(FileNotFoundError):
                 os.unlink(endpoint.removeprefix("ipc://"))
+        self._closed = True
 
     def _socket_setup(self) -> None:
         """Initialize sockets
@@ -715,11 +751,26 @@ class EventPublisherFactory:
 
     @classmethod
     def create(
-        cls, config: PublisherConfig | None, data_parallel_rank: int = 0
+        cls,
+        config: PublisherConfig | None,
+        data_parallel_rank: int = 0,
+        *,
+        checkpointing: bool = False,
+        defer: bool = False,
     ) -> EventPublisher:
         """Create publisher from a config mapping."""
         if config is None or not config.enable_events or config.publisher == "null":
             return NullEventPublisher()
+
+        if (
+            checkpointing
+            and isinstance(config, KVEventsConfig)
+            and config.publisher == "zmq"
+            and config._frontend_endpoint is None
+        ):
+            from vllm.distributed.kv_events_checkpoint import CheckpointEventPublisher
+
+            return CheckpointEventPublisher(config, data_parallel_rank, defer=defer)
 
         kind = config.publisher
         try:
@@ -728,6 +779,17 @@ class EventPublisherFactory:
             raise ValueError(f"Unknown event publisher '{kind}'") from exc
 
         if kind == "zmq":
+            fields = ("endpoint", "replay_endpoint", "topic")
+            if isinstance(config, KVEventsConfig):
+                fields += ("snapshot_endpoint",)
+            config = replace(
+                config,
+                **{
+                    name: resolve_network_address(value)
+                    for name in fields
+                    if (value := getattr(config, name)) is not None
+                },
+            )
             kwargs = {name: getattr(config, name) for name in cls._TRANSPORT_FIELDS}
             if isinstance(config, KVEventsConfig):
                 kwargs.update(

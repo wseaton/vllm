@@ -3,6 +3,7 @@
 import socket
 import threading
 
+import psutil
 import pytest
 import zmq
 
@@ -16,9 +17,39 @@ from vllm.utils.network_utils import (
     make_zmq_listener,
     make_zmq_path,
     make_zmq_socket,
+    resolve_network_address,
     split_host_port,
     split_zmq_path,
 )
+
+
+def test_interface_address_is_resolved_again_after_network_change(monkeypatch):
+    entry = next(
+        entry
+        for entries in psutil.net_if_addrs().values()
+        for entry in entries
+        if entry.family == socket.AF_INET
+    )
+    addresses = {"eth0": [entry._replace(address="10.0.0.1")]}
+    monkeypatch.setattr(psutil, "net_if_addrs", lambda: addresses)
+    monkeypatch.setenv("VLLM_HOST_IP", "192.0.2.123")
+    assert resolve_network_address("{ip:eth0}") == "10.0.0.1"
+    addresses["eth0"] = [entry._replace(address="10.0.0.2")]
+    assert (
+        resolve_network_address("kv@{ip:eth0}:8000@model") == "kv@10.0.0.2:8000@model"
+    )
+    assert resolve_network_address("tcp://*:5557") == "tcp://*:5557"
+    addresses.clear()
+    with pytest.raises(ValueError, match="exactly one IPv4"):
+        resolve_network_address("{ip:eth0}")
+    addresses["eth0"] = [
+        entry._replace(address="10.0.0.1"),
+        entry._replace(address="10.0.0.2"),
+    ]
+    with pytest.raises(ValueError, match="exactly one IPv4"):
+        resolve_network_address("{ip:eth0}")
+    with pytest.raises(ValueError, match="Invalid interface"):
+        resolve_network_address("{ip:}")
 
 
 def test_get_file_store_init_method_is_unique():

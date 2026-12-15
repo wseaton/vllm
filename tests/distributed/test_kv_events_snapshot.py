@@ -3,12 +3,14 @@
 import gc
 import queue
 import random
+import socket
 import threading
 import time
 import uuid
 from collections import Counter
 
 import msgspec
+import psutil
 import pytest
 import zmq
 
@@ -1189,3 +1191,85 @@ def test_restart_changes_epoch(publisher):
         c.close()
         if replacement:
             replacement.shutdown()
+
+
+@pytest.mark.parametrize("defer", [False, True])
+def test_checkpoint_rebuilds_event_transports(monkeypatch, defer):
+    """Each restore advertises the new IP and an empty, distinct cache epoch."""
+    entry = next(
+        entry
+        for entries in psutil.net_if_addrs().values()
+        for entry in entries
+        if entry.family == socket.AF_INET
+    )
+    addresses = {"checkpoint0": [entry._replace(address="127.0.0.1")]}
+    monkeypatch.setattr(psutil, "net_if_addrs", lambda: addresses)
+    monkeypatch.setenv("VLLM_HOST_IP", "127.0.0.1")
+    config = KVEventsConfig(
+        enable_kv_cache_events=True,
+        endpoint="tcp://*:0",
+        replay_endpoint="tcp://*:0",
+        snapshot_endpoint="tcp://*:0",
+        topic="kv@{ip:checkpoint0}:8000@model",
+    )
+    publisher = EventPublisherFactory.create(config, checkpointing=True, defer=defer)
+    epochs = set()
+    try:
+        if defer:
+            assert publisher.get_publisher_config() is None
+        for cycle in range(3):
+            address = f"127.0.0.{cycle + 1}"
+            addresses["checkpoint0"] = [entry._replace(address=address)]
+            publisher.checkpoint_restore()
+            publisher.checkpoint_restore()
+            effective = publisher.get_publisher_config()
+            assert isinstance(effective, KVEventsConfig)
+            assert effective.topic == f"kv@{address}:8000@model"
+            endpoints = (effective.endpoint, effective.snapshot_endpoint)
+            reply = request(endpoints)
+            assert reply[1] not in epochs
+            epochs.add(reply[1])
+            assert not any(msgspec.msgpack.decode(chunk)[1] for chunk in reply[2:])
+
+            publisher.publish(batch([stored([1]), stored([1], medium="CPU")]))
+            deadline = time.monotonic() + 5
+            while True:
+                reply = request(endpoints)
+                if any(msgspec.msgpack.decode(chunk)[1] for chunk in reply[2:]):
+                    break
+                assert time.monotonic() < deadline, "published cache never appeared"
+
+            publisher.checkpoint_prepare()
+            publisher.checkpoint_prepare()
+            # Every transport must release its listener before capture.
+            for endpoint in (
+                effective.endpoint,
+                effective.replay_endpoint,
+                effective.snapshot_endpoint,
+            ):
+                with zmq.Context.instance().socket(zmq.ROUTER) as probe:
+                    probe.bind(endpoint)
+            assert publisher.get_publisher_config() is None
+        assert config.topic == "kv@{ip:checkpoint0}:8000@model"
+    finally:
+        publisher.shutdown()
+
+
+def test_checkpoint_startup_defers_event_listener():
+    """An occupied endpoint is harmless until restore, which must fail closed."""
+    with socket.socket() as reservation:
+        reservation.bind(("127.0.0.1", 0))
+        reservation.listen()
+        port = reservation.getsockname()[1]
+        publisher = EventPublisherFactory.create(
+            KVEventsConfig(enable_kv_cache_events=True, endpoint=f"tcp://*:{port}"),
+            checkpointing=True,
+            defer=True,
+        )
+        try:
+            assert publisher.get_publisher_config() is None
+            with pytest.raises(zmq.ZMQError):
+                publisher.checkpoint_restore()
+            assert publisher.get_publisher_config() is None
+        finally:
+            publisher.shutdown()

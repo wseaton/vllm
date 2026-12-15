@@ -5,6 +5,28 @@ starts late, restarts or misses events, it can load a snapshot of a publisher's
 current cache state and then follow the live stream from where the snapshot
 ends. Snapshots do not depend on the replay buffer.
 
+## Process checkpoint lifecycle
+
+With sleep mode enabled, the Python engine's built-in ZMQ KV publisher closes its
+publication, replay and snapshot transports before reporting `PREPARED`. Failure
+to stop either background thread fails preparation. Startup preparation defers
+these listeners until restore. Custom publishers, EC publishers and Rust frontend
+event forwarding do not opt into this lifecycle.
+
+Restore creates a new publisher and snapshot recorder with an empty cache index,
+new publisher identity and fresh replay sequence. Snapshot-aware routers must
+bootstrap the new identity; events from the old identity are not valid state for
+the restored engine. An `AllBlocksCleared` batch also resets GPU cache consumers;
+consumers of CPU KV state must use the fresh snapshot identity.
+
+Endpoint and topic strings may contain `{ip:eth0}` to resolve the current IPv4
+address of a named interface each time transports are created. The original
+configuration keeps the template. No address is cached across checkpoints.
+Wildcard listener endpoints avoid binding to a captured pod IP, while a topic
+such as `kv@{ip:eth0}:8000@thinkingmachines/Inkling-2-Small` identifies the new
+serving address. Missing or ambiguous interfaces and bind failures fail restore
+before serving resumes. IPv6 interface templates are not supported.
+
 ## Enable snapshots
 
 ```bash

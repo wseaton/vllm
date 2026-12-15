@@ -22,7 +22,11 @@ from vllm.distributed.ec_transfer.ec_connector.factory import ECConnectorFactory
 from vllm.distributed.ec_transfer.ec_connector.metrics import ECConnectorStats
 from vllm.distributed.ec_transfer.ec_connector.utils import PlaceholderMetadataResolver
 from vllm.distributed.ec_transfer.ec_events import ECCacheEvent, ECEventBatch
-from vllm.distributed.kv_events import EventPublisherFactory, KVEventBatch
+from vllm.distributed.kv_events import (
+    EventPublisher,
+    EventPublisherFactory,
+    KVEventBatch,
+)
 from vllm.distributed.kv_transfer.kv_connector.factory import KVConnectorFactory
 from vllm.distributed.kv_transfer.kv_connector.utils import MROPE_POSITION_DELTA_KEY
 from vllm.distributed.kv_transfer.kv_connector.v1 import (
@@ -226,6 +230,8 @@ class Scheduler(SchedulerInterface):
         self.kv_event_publisher = EventPublisherFactory.create(
             self.kv_events_config,
             self.parallel_config.data_parallel_index,
+            checkpointing=vllm_config.model_config.enable_sleep_mode,
+            defer=vllm_config.model_config.checkpoint_prepare_on_startup,
         )
         self.ec_event_publisher = EventPublisherFactory.create(
             self.ec_events_config,
@@ -3848,6 +3854,9 @@ class Scheduler(SchedulerInterface):
         config = self.kv_event_publisher.get_publisher_config()
         assert config is None or isinstance(config, KVEventsConfig)
         return config
+
+    def get_event_publishers(self) -> tuple[EventPublisher, EventPublisher]:
+        return self.kv_event_publisher, self.ec_event_publisher
 
     def _connector_finished(
         self, request: Request

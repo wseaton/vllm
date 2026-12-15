@@ -200,11 +200,20 @@ For further details on derenderer APIs, please refer to [this page](derenderer.m
 
 ## Process Checkpoint APIs
 
-For external checkpoint/restore orchestrators, available with `--enable-sleep-mode`. Preparing drains the engine and releases its KV cache and other external state, any number of times. Until `/checkpoint/restore`, new requests get a retryable error and `/health` still returns 200, as while asleep. `--checkpoint-prepare-on-startup` prepares each engine once it starts, so its state is `prepared`, never `running`, until `/checkpoint/restore`. Wait for `/checkpoint/status` to return 200 before capturing. With a KV connector, the engine prepares only if the connector supports it. `NixlConnector` needs `--checkpoint-prepare-on-startup` and does not support push mode. Each restore gives the startup KV engine id a new random suffix, so restored replicas get distinct `remote_engine_id` values and repeated restores do not lengthen it. `OffloadingConnector` supports CPU-only offloading checkpoints: prepare frees the CPU region and restore initializes it again. Secondary tiers remain unsupported.
+For external checkpoint/restore orchestrators, available with `--enable-sleep-mode`. Preparing drains the engine and releases its KV cache and other external state, any number of times. Until `/checkpoint/restore`, new requests get a retryable error and `/health` still returns 200, as while asleep. `--checkpoint-prepare-on-startup` prepares each engine once it starts, so its state is `prepared`, never `running`, until `/checkpoint/restore`. Wait for `/checkpoint/status` to return 200 before capturing. With a KV connector, the engine prepares only if the connector supports it. `NixlConnector` needs `--checkpoint-prepare-on-startup` and does not support push mode. Each restore gives the startup KV engine id a new random suffix, so restored replicas get distinct `remote_engine_id` values and repeated restores do not lengthen it.
 
 - `/checkpoint/prepare` - Start preparing, draining with `?mode=wait` (default), `abort` or `keep`; 200 once started or already preparing, 400 if the engine cannot prepare now
 - `/checkpoint/status` - Return the state: 200 once prepared, 503 until then, 500 after a failure
 - `/checkpoint/restore` - Bring back released state and serve; 200 if already restoring or serving, 400 while preparing or after a failure
+
+Native `OffloadingConnector` supports CPU-only and P2P-tier configurations in this
+candidate through [deferred initialization and reconstruction](../../features/kv_offloading_usage.md#process-checkpoints).
+The Python engine also releases and recreates its built-in ZMQ KV publisher,
+including [snapshot identity and destination address resolution](../../features/kv_events.md#process-checkpoint-lifecycle).
+HiSparse, other offloading tiers, custom event publishers and Rust frontend event
+forwarding remain unsupported. `/health` does not establish checkpoint readiness
+or complete asynchronous CPU/P2P initialization; use lifecycle status and verify
+the tier readiness and actual routed requests separately.
 
 ## Server in development mode
 

@@ -142,6 +142,33 @@ cause an OOM kill after the server becomes healthy.
 
 An engine can pass `/health` while a P2P tier is still preparing for handoff.
 
+## Process checkpoints
+
+On CUDA, `--enable-sleep-mode --checkpoint-prepare-on-startup` defers native CPU
+and multi-tier allocation until restore. Preparing a running engine releases its
+offload resources. Restore creates an empty CPU tier and starts the configured
+P2P secondary tiers. Other secondary tiers and direct storage are not enabled for
+checkpointing in this candidate. The P2P listener's address and port must be
+available on the destination. Restore uses the background initialization settings
+described above. Host mappings and transfers are rebuilt, so CPU addresses need
+not remain unchanged. Old CPU KV contents and peer sessions are discarded.
+HiSparse checkpointing is unsupported. See the [process checkpoint APIs](../serving/online_serving/README.md#process-checkpoint-apis).
+
+For replacement pods, set the P2P tier's `host` to `"{ip:eth0}"` (substitute the
+actual pod-network interface). Each initialization resolves the interface's
+current IPv4 address from the process's network namespace. It does not reuse
+`POD_IP` or `VLLM_HOST_IP` from the captured environment. A missing interface or
+multiple IPv4 addresses is an error; the engine must not become ready with a
+stale address. Literal addresses retain their existing behavior.
+
+Use the same template in the KV-event topic, for example
+`"kv@{ip:eth0}:8000@thinkingmachines/Inkling-2-Small"`, with wildcard event and
+snapshot listeners. This preserves an immutable workload specification across
+pods: remove the `POD_IP` fieldRef and environment interpolation from these
+settings rather than relaxing snapshotd's fingerprint validation. This mechanism
+only rebinds native P2P and ZMQ KV-event transports; it does not rewrite arbitrary
+environment variables, NIXL P/D endpoints or other application sockets.
+
 ## Direct Storage Setup
 
 Set `spec_name` to `"FSOffloadingSpec"` to transfer blocks directly between GPU memory and files under `root_dir`. The worker backend is selected by `fs_backend`; the only backend is `gds`, which uses NVIDIA GPUDirect Storage (cuFile) and requires an NVIDIA GPU, `libcufile`, and a GDS-capable filesystem.

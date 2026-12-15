@@ -11,6 +11,7 @@ if TYPE_CHECKING:
     from vllm.config import VllmConfig
     from vllm.config.kv_events import KVEventsConfig
     from vllm.distributed.ec_transfer.ec_connector.base import ECConnectorBase
+    from vllm.distributed.kv_events import EventPublisher
     from vllm.distributed.kv_transfer.kv_connector.v1 import KVConnectorBase_V1
     from vllm.v1.core.sched.output import GrammarOutput, SchedulerOutput
     from vllm.v1.engine import EngineCoreOutputs
@@ -36,6 +37,10 @@ class PauseState(enum.IntEnum):
 
 
 class SchedulerInterface(ABC):
+    def get_event_publishers(self) -> Sequence["EventPublisher"]:
+        """Publishers whose external resources participate in process checkpoints."""
+        raise NotImplementedError("Scheduler does not expose checkpoint publishers")
+
     @abstractmethod
     def __init__(
         self,

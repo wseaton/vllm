@@ -18,6 +18,7 @@ from typing_extensions import override
 
 import vllm.envs as envs
 from vllm.logger import init_logger
+from vllm.utils.network_utils import resolve_network_address
 from vllm.v1.core.kv_cache_utils import get_none_hash_seed
 from vllm.v1.kv_offload.base import (
     LookupResult,
@@ -353,6 +354,7 @@ class P2PSecondaryTierManager(DeferredPrimaryRegionSetup):
         self._hash_seed: str | None = None
         if host is None:
             host = envs.VLLM_P2P_SIDE_CHANNEL_HOST
+        host = resolve_network_address(host)
         if port is None:
             port = envs.VLLM_P2P_SIDE_CHANNEL_PORT
         # One control socket per DP replica: offset the base by the global

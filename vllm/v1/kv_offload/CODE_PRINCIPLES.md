@@ -120,11 +120,12 @@ together.
 
 ## Config and lifecycle
 
-- Process checkpoints release a drained worker's external registrations before
-  freeing shared pages. Keep mappings stable, synchronize other mapped workers
-  through the supplied barrier, and restore registration before reporting ready.
-- A spec must reject checkpoint capture when any configured tier lacks lifecycle
-  support; ordinary shutdown support does not establish checkpoint safety.
+- Process checkpoints use the native facade's teardown/rebuild lifecycle. Drain
+  transfers and stop tier polling before releasing registrations or host memory.
+  A failure to stop a transport must prevent successful checkpoint preparation.
+- Startup deferral does not imply background readiness: async host setup still
+  reports readiness through worker metadata, and secondary tiers gate their own
+  registrations. Preserve those gates when reconstructing resources.
 
 - A default must be justified; add an env var or CLI flag only when automatic
   selection is insufficient. Validate configuration at startup and fail fast.

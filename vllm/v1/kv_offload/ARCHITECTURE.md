@@ -91,11 +91,12 @@ Native offload core
 
 ## Maintaining this map
 
-Process checkpoint preparation runs after request and transfer drains. The
-connector asks the spec whether capture is supported, then delegates host-region
-release/reinitialization to the worker. The CPU worker unregisters its region,
-joins the supplied peer barrier, and discards pages while retaining addresses.
-Secondary tiers remain unsupported until their transport lifecycle is implemented.
+The native offloading facade owns process-checkpoint teardown and reconstruction
+of its scheduler and worker halves. Startup preparation validates the spec but
+defers resource creation. A drained prepare shuts down tier transports and worker
+registrations and releases host mappings. Restore rebuilds an empty CPU/P2P tier
+through normal initialization, re-registers GPU cache views and rebinds the core
+cache-manager callback. Other secondary tiers do not opt into this lifecycle.
 
 Update it in the same PR that adds, removes, or moves a role or boundary. Use
 symbol names, not line numbers, so renames and line drift do not make the map
