@@ -23,7 +23,11 @@ from vllm.distributed import (
 )
 from vllm.forward_context import get_forward_context, is_forward_context_available
 from vllm.model_executor.model_loader.weight_utils import default_weight_loader
-from vllm.model_executor.utils import replace_parameter, set_weight_attrs
+from vllm.model_executor.utils import (
+    refill_derived,
+    replace_parameter,
+    set_weight_attrs,
+)
 from vllm.platforms import current_platform
 
 from .ops import use_sm100_kernels
@@ -253,16 +257,23 @@ class Inkling2Experts(nn.Module):
                     replace_parameter(self, attr, getattr(self.mega, attr))
                     setattr(self.mega, attr, getattr(self, attr).data)
             return
-        self.humming = (
+        humming = (
             HummingNVFP4Experts(weights, self.shapes)
             if self.humming_nvfp4
             else HummingExperts(weights, self.shapes, self.nvfp4)
         )
-        # The Humming copies replace the checkpoint layout.
         for name in ("w13", "w2"):
-            for suffix in ("weight", "weight_scale"):
-                param = getattr(self, f"{name}_{suffix}")
-                param.data = param.data.new_empty((0,))
+            for suffix, tensor in humming.tensors[name].items():
+                attr = f"{name}_{suffix}"
+                if suffix in ("weight", "weight_scale"):
+                    replace_parameter(self, attr, tensor)
+                    humming.tensors[name][suffix] = getattr(self, attr).data
+                else:
+                    humming.tensors[name][suffix] = refill_derived(
+                        self, f"_humming_{attr}", tensor
+                    )
+        humming.locks = refill_derived(self, "_humming_locks", humming.locks)
+        self.humming = humming
 
     def plan(self, tokens: int):
         return expert_plan(tokens, self.topk, self.num_experts, self.nvfp4, self.shapes)

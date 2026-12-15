@@ -661,7 +661,7 @@ def test_moe_layer_matches_reference(dist_init, fmt: str, tokens: int):
     [1, 8, 33, 1024] if current_platform.is_device_capability_family(120) else [],
 )
 def test_humming_nvfp4_preserves_quantized_experts(dist_init, tokens: int):
-    """Repacked W4A4 experts release checkpoint storage and preserve graph output."""
+    """Repacked W4A4 experts share parameter storage and preserve graph output."""
     from vllm.config import KernelConfig, VllmConfig, set_current_vllm_config
     from vllm.models.inkling2.configs import Inkling2ModelConfig
 
@@ -677,8 +677,13 @@ def test_humming_nvfp4_preserves_quantized_experts(dist_init, tokens: int):
             model.experts.process_weights_after_loading()
         models.append(model)
     control, candidate = models
-    assert candidate.experts.w13_weight.numel() == 0
-    assert candidate.experts.w2_weight.numel() == 0
+    for name in ("w13", "w2"):
+        for suffix in ("weight", "weight_scale"):
+            param = getattr(candidate.experts, f"{name}_{suffix}")
+            assert (
+                param.data_ptr()
+                == candidate.experts.humming.tensors[name][suffix].data_ptr()
+            )
     x = torch.randn(tokens + 3, config.hidden_size, device="cuda").bfloat16()
     padding = torch.arange(x.shape[0], device="cuda") >= tokens
 
@@ -699,6 +704,58 @@ def test_humming_nvfp4_preserves_quantized_experts(dist_init, tokens: int):
         graph.replay()
         torch.testing.assert_close(captured, expected, atol=0, rtol=0)
         assert (captured[tokens:] == 0).all()
+
+
+@pytest.mark.parametrize("fmt", FORMATS)
+@torch.inference_mode()
+def test_moe_reload_preserves_packed_weights_and_graph(dist_init, fmt: str):
+    """Reload checkpoint bytes twice without moving packed weights or graph inputs."""
+    from vllm.model_executor.model_loader.reload.direct import (
+        begin_direct_reload,
+        record_checkpoint_layout,
+    )
+    from vllm.model_executor.model_loader.weight_utils import finalize_model_weights
+    from vllm.models.inkling2.configs import Inkling2ModelConfig
+
+    config = Inkling2ModelConfig(**vars(MOE_CONFIG))
+    weights = _random_moe_weights(fmt)
+    args = (config,) if _is_rocm else (config, fmt)
+    with torch.device("cuda"):
+        model = moe_module.Inkling2MoE(*args)
+    for name, param in model.named_parameters():
+        param.weight_loader(param, weights[name])
+    record_checkpoint_layout(model)
+    finalize_model_weights(model)
+
+    def tensors():
+        result = dict(model.named_parameters())
+        if (humming := getattr(model.experts, "humming", None)) is not None:
+            result["locks"] = humming.locks
+            for projection, packed in humming.tensors.items():
+                result.update({f"{projection}.{k}": v for k, v in packed.items()})
+        return result
+
+    addresses = {name: t.data_ptr() for name, t in tensors().items()}
+    packed = {name: t.clone() for name, t in tensors().items()}
+    x = torch.randn(5, config.hidden_size, device="cuda").bfloat16()
+    expected = model(x)
+    graph = torch.cuda.CUDAGraph()
+    with torch.cuda.graph(graph):
+        captured = model(x)
+    for _ in range(2):
+        for param in model.parameters():
+            param.zero_()
+        begin_direct_reload(model)
+        for name, param in model.named_parameters():
+            param.weight_loader(param, weights[name])
+        finalize_model_weights(model)
+        assert {name: t.data_ptr() for name, t in tensors().items()} == addresses
+        for name, tensor in tensors().items():
+            torch.testing.assert_close(
+                tensor.view(torch.uint8), packed[name].view(torch.uint8), atol=0, rtol=0
+            )
+        graph.replay()
+        torch.testing.assert_close(captured, expected, atol=0, rtol=0)
 
 
 @requires_packed_experts
