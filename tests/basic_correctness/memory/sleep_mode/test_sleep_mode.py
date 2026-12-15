@@ -11,9 +11,11 @@ import torch
 import vllm.device_allocator.cumem as cumem
 import vllm.envs as envs
 from vllm import LLM, AsyncEngineArgs, AsyncLLMEngine, SamplingParams
+from vllm.device_allocator import get_mem_allocator_instance
 from vllm.model_executor.model_loader import get_model_loader
 from vllm.platforms import current_platform
 from vllm.utils.mem_constants import GiB_bytes
+from vllm.v1.engine import CheckpointState
 
 from ....utils import (
     create_new_process_for_each_test,
@@ -401,6 +403,142 @@ def test_deep_sleep_async(gpu_memory_cleared):
 
         # cmp output
         assert output.outputs[0].text == output2.outputs[0].text
+
+    asyncio.run(test())
+
+
+def _weights_discarded(worker) -> bool:
+    allocator = get_mem_allocator_instance()
+    data = allocator.pointer_to_data  # ty: ignore[missing-attribute]
+    weights = {ptr: d for ptr, d in data.items() if d.tag == "weights"}
+    parameters = {
+        p.untyped_storage().data_ptr() for p in worker.get_model().parameters()
+    }
+    # Buffers can share an allocation with parameters and must retain a backup.
+    # At least one allocation containing parameters must actually be discarded;
+    # level-1 sleep would leave every such allocation backed up on the CPU.
+    discarded_parameters = any(
+        d.cpu_backup_tensor is None
+        and any(ptr <= p < ptr + d.handle[1] for p in parameters)
+        for ptr, d in weights.items()
+    )
+    return discarded_parameters and all(d.is_asleep for d in weights.values())
+
+
+def _draft_checksums(worker) -> dict[str, str]:
+    from vllm.model_executor.model_loader.weight_checksum import compute_tensor_digests
+
+    draft = worker.get_draft_model()
+    return {} if draft is None else compute_tensor_digests(draft)
+
+
+@create_new_process_for_each_test()
+@pytest.mark.parametrize("with_draft", [False, True])
+def test_checkpoint_release_weights(
+    monkeypatch, gpu_memory_cleared, tmp_path, with_draft
+):
+    """With `checkpoint_release_weights`, preparing for a process checkpoint
+    takes the weights off the GPU, and restoring brings the same weights back
+    through the model loader. A second cycle does the same."""
+    # Needed for collective_rpc to run a function on the worker.
+    monkeypatch.setenv("VLLM_ALLOW_INSECURE_SERIALIZATION", "1")
+    monkeypatch.setenv("VLLM_BATCH_INVARIANT", "1")
+    model = "vllm/tiny-random-LlamaForCausalLM"
+    speculative_config = None
+    if with_draft:
+        from safetensors.torch import save_file
+        from transformers import LlamaConfig, LlamaForCausalLM
+
+        # Separate large parameter allocations from small retained buffers, so
+        # discarding draft weights cannot be hidden by allocator co-location.
+        torch.manual_seed(0)
+        target = LlamaForCausalLM(
+            LlamaConfig(
+                vocab_size=8192,
+                hidden_size=1024,
+                intermediate_size=2048,
+                num_hidden_layers=2,
+                num_attention_heads=8,
+                num_key_value_heads=8,
+                max_position_embeddings=256,
+            )
+        )
+        model = str(tmp_path / "target")
+        target.save_pretrained(model)
+        config = target.config
+        config.num_hidden_layers = 1
+        config.architectures = ["EagleLlamaForCausalLM"]
+        draft_path = tmp_path / "draft"
+        config.save_pretrained(draft_path)
+        weights = {
+            name.removeprefix("model."): value.contiguous()
+            for name, value in target.state_dict().items()
+            if name.startswith("model.layers.0.") and "input_layernorm" not in name
+        }
+        weights["fc.weight"] = torch.cat(
+            [
+                torch.eye(config.hidden_size),
+                torch.zeros_like(torch.eye(config.hidden_size)),
+            ],
+            dim=1,
+        )
+        save_file(weights, draft_path / "model.safetensors")
+        del target
+        speculative_config = {
+            "method": "eagle",
+            "model": str(draft_path),
+            "num_speculative_tokens": 2,
+        }
+
+    async def test():
+        engine_args = AsyncEngineArgs(
+            model=model,
+            skip_tokenizer_init=True,
+            dtype="bfloat16",
+            enable_sleep_mode=True,
+            checkpoint_release_weights=True,
+            gpu_memory_utilization=0.1,
+            max_model_len=256,
+            max_num_seqs=2,
+            kv_cache_memory_bytes=128 * 1024**2,
+            speculative_config=speculative_config,
+        )
+        llm = AsyncLLMEngine.from_engine_args(engine_args)
+        prompt = {"prompt_token_ids": [1, 25, 48]}
+        sampling_params = SamplingParams(temperature=0, max_tokens=10)
+
+        async def generate(request_id: str) -> list[int]:
+            outputs = llm.generate(prompt, sampling_params, request_id=request_id)
+            async for output in outputs:  # noqa: B007
+                pass
+            return list(output.outputs[0].token_ids)
+
+        expected = await generate("before")
+        checksums = await llm.collective_rpc("compute_weight_checksums")
+        draft_checksums = await llm.collective_rpc(_draft_checksums)
+        assert all(bool(digests) == with_draft for digests in draft_checksums)
+        for cycle in range(2):
+            assert await llm.checkpoint_prepare() is None
+            async with asyncio.timeout(60):
+                while True:
+                    state, error = await llm.checkpoint_state()
+                    assert state != CheckpointState.FAILED, error
+                    if state == CheckpointState.PREPARED:
+                        break
+                    await asyncio.sleep(0.1)
+            assert all(await llm.collective_rpc(_weights_discarded))
+
+            await llm.checkpoint_restore()
+            assert await llm.collective_rpc("compute_weight_checksums") == checksums
+            assert await llm.collective_rpc(_draft_checksums) == draft_checksums
+            assert await generate(f"after-{cycle}") == expected
+
+        await llm.collective_rpc("reset_weights")
+        error = await llm.checkpoint_prepare()
+        assert error is not None and "unchanged startup weights" in error
+        state, _ = await llm.checkpoint_state()
+        assert state == CheckpointState.RUNNING
+        llm.shutdown()
 
     asyncio.run(test())
 

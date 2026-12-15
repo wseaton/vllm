@@ -1054,6 +1054,8 @@ class EngineCore:
                     self.collective_rpc("flush_aux_output", args=(metadata,))
             if preparing:
                 self.release_kv_cache_memory()
+                if self.vllm_config.model_config.checkpoint_release_weights:
+                    self.model_executor.discard(("weights",))
                 # The scheduler-side connector stops first and restarts last.
                 if (kv_connector := self.scheduler.get_kv_connector()) is not None:
                     kv_connector.checkpoint_prepare()
@@ -2650,6 +2652,11 @@ class EngineCoreProc(EngineCore):
                 f"{type(kv_connector).__name__} does not support process "
                 "checkpoints with this configuration"
             )
+        if self.vllm_config.model_config.checkpoint_release_weights:
+            if not self.model_executor.supports_checkpoint_release_weights:
+                return "Executor does not support checkpoint weight release"
+            if any(self.collective_rpc("has_checkpoint_weight_changes")):
+                return "Checkpoint weight release requires unchanged startup weights"
         self._checkpoint_state = CheckpointState.PREPARING
         try:
             self.pause_generation(mode=mode, clear_cache=False)
@@ -2677,6 +2684,9 @@ class EngineCoreProc(EngineCore):
                 kv_transfer_config.engine_id = engine_id
                 args = (engine_id,)
             self.collective_rpc("checkpoint_restore", args=args)
+            if self.vllm_config.model_config.checkpoint_release_weights:
+                self.model_executor.wake_up(["weights"])
+                self.collective_rpc("reload_weights")
             if (kv_connector := self.scheduler.get_kv_connector()) is not None:
                 kv_connector.checkpoint_restore()
             for publisher in self.scheduler.get_event_publishers():

@@ -62,6 +62,7 @@ class Executor(ABC):
 
     uses_ray: bool = False  # whether the executor uses Ray for orchestration.
     supports_pp: bool = False  # whether the executor supports PP
+    supports_checkpoint_release_weights: bool = False
 
     @staticmethod
     def get_class(vllm_config: VllmConfig) -> type["Executor"]:
@@ -110,6 +111,19 @@ class Executor(ABC):
         self,
         vllm_config: VllmConfig,
     ) -> None:
+        if vllm_config.model_config.checkpoint_release_weights:
+            if not self.supports_checkpoint_release_weights:
+                raise ValueError(
+                    f"{type(self).__name__} does not support checkpoint_release_weights"
+                )
+            if vllm_config.weight_transfer_config is not None:
+                raise ValueError(
+                    "checkpoint_release_weights does not support weight transfer"
+                )
+            if vllm_config.load_config.load_format == "dummy":
+                raise ValueError(
+                    "checkpoint_release_weights requires reloadable model weights"
+                )
         self.vllm_config = vllm_config
         self.model_config = vllm_config.model_config
         self.cache_config = vllm_config.cache_config

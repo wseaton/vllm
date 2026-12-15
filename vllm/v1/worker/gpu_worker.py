@@ -247,6 +247,7 @@ class Worker(WorkerBase):
         self._weight_update_active = False
         # Update targets (is_draft) whose weights may be incomplete.
         self._incomplete_weight_updates: set[bool] = set()
+        self._checkpoint_weights_modified = False
         self._weight_update_is_draft = False
         # Set by the engine while a pause has emptied the KV cache.
         self._kv_cache_reclaimable = False
@@ -307,20 +308,24 @@ class Worker(WorkerBase):
             )
         return parameters
 
-    def _discardable_parameters(self, model: nn.Module) -> set[int]:
+    def _discardable_parameters(
+        self, model: nn.Module, keep_draft: bool = False
+    ) -> set[int]:
         """Storage of the parameters the weight update rewrites."""
         storage = {
             name: parameter.untyped_storage().data_ptr()
             for name, parameter in self._get_sleep_parameters(model).items()
         }
+        patterns = list(self.model_config.sleep_preserve_parameter_names)
+        if keep_draft:
+            patterns.append("draft.*")
         preserved: set[int] = set()
-        for pattern in self.model_config.sleep_preserve_parameter_names:
+        for pattern in patterns:
             matches = fnmatch_filter(storage, pattern)
             if not matches and pattern != "draft.*":
                 raise ValueError(f"No parameter matches sleep retention: {pattern}")
             preserved.update(storage[name] for name in matches)
         draft_names = fnmatch_filter(storage, "draft.*")
-        patterns = self.model_config.sleep_preserve_parameter_names
         if draft_names and not any(fnmatch_filter(draft_names, p) for p in patterns):
             logger.warning_once(
                 "Level 2 sleep discards draft model weights; reload_weights "
@@ -394,6 +399,18 @@ class Worker(WorkerBase):
 
     def discard(self, tags: tuple[str, ...]) -> None:
         self._sleeping_tags.update(tags)
+        if "weights" in tags:
+            if loader := _bound_model_loader(self.model_runner):
+                loader.on_sleep(2)
+            # Reload rewrites target parameters only. Retain DSpark/draft state,
+            # buffers and explicitly preserved parameters; discard the rest.
+            self.sleep_mode_backend.suspend(
+                self._discardable_parameters(self.model_runner.model, keep_draft=True),
+                tags=("weights",),
+            )
+            tags = tuple(tag for tag in tags if tag != "weights")
+            if not tags:
+                return
         if has_kv_transfer_group() and "kv_cache" in tags:
             get_kv_transfer_group().unregister_kv_caches()
         # Outside the allocator pool, like in sleep.
@@ -449,6 +466,7 @@ class Worker(WorkerBase):
         return {prefix + name: digest for name, digest in digests.items()}
 
     def reset_weights(self) -> None:
+        self._checkpoint_weights_modified = True
         zero_weights(self.model_runner.get_model())
 
     def _maybe_get_memory_pool_context(self, tag: str) -> AbstractContextManager:
@@ -709,6 +727,8 @@ class Worker(WorkerBase):
     def update_config(self, overrides: dict[str, Any]) -> None:
         """Apply config overrides to the worker, its model runner and the
         shared VllmConfig."""
+        if overrides:
+            self._checkpoint_weights_modified = True
         allowed_config_names = {"load_config", "model_config"}
         for config_name, config_overrides in overrides.items():
             if config_name not in allowed_config_names:
@@ -729,6 +749,8 @@ class Worker(WorkerBase):
         weights_path: str | None = None,
         is_checkpoint_format: bool = True,
     ) -> None:
+        if weights_iterator is not None or weights_path is not None:
+            self._checkpoint_weights_modified = True
         # Kernel-format weights are copied into place, needing no room.
         kv_cache_loan = (
             kv_cache_lent_for_weight_update(
@@ -1759,6 +1781,9 @@ class Worker(WorkerBase):
     def has_incomplete_weight_update(self) -> bool:
         return bool(self._incomplete_weight_updates)
 
+    def has_checkpoint_weight_changes(self) -> bool:
+        return self._checkpoint_weights_modified or self.has_incomplete_weight_update()
+
     def start_weight_update(self) -> None:
         """Start a new weight update session.
 
@@ -1779,6 +1804,7 @@ class Worker(WorkerBase):
     def _start_weight_update(self, is_draft: bool = False) -> None:
         self._check_weight_transfer_engine()
         assert self.weight_transfer_engine is not None
+        self._checkpoint_weights_modified = True
 
         if is_draft and not self.weight_transfer_engine.supports_draft_weight_update:
             raise RuntimeError(

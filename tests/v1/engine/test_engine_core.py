@@ -1035,6 +1035,7 @@ def test_checkpoint_prepare_then_restore_run_in_order():
     no-op."""
     core, scheduler = _pausable_engine_core_proc()
     core.vllm_config = MagicMock()
+    core.vllm_config.model_config.checkpoint_release_weights = False
     core.model_executor.is_sleeping = False
     core._reset_caches = MagicMock()  # type: ignore[method-assign]
     core.reject_new_requests = False
@@ -1090,6 +1091,7 @@ def test_checkpoint_restore_without_kv_transfer_passes_no_engine_id():
     """Workers whose `checkpoint_restore` takes no arguments keep working."""
     core, scheduler = _pausable_engine_core_proc()
     core.vllm_config = MagicMock(kv_transfer_config=None)
+    core.vllm_config.model_config.checkpoint_release_weights = False
     core.model_executor.is_sleeping = False
     core._reset_caches = MagicMock()  # type: ignore[method-assign]
     core.reject_new_requests = False
@@ -1108,6 +1110,7 @@ def test_checkpoint_prepare_refuses_unsupported_kv_connector():
     engine refuse to prepare, with nothing paused."""
     core, scheduler = _pausable_engine_core_proc()
     core.vllm_config = MagicMock()
+    core.vllm_config.model_config.checkpoint_release_weights = False
     core.model_executor.is_sleeping = False
     kv_connector = MagicMock()
     kv_connector.supports_checkpoint.return_value = False
@@ -1126,6 +1129,7 @@ def test_checkpoint_prepare_fails_on_drain_barrier_error(deferred: bool):
     still rejecting, whether the drain completes at once or later."""
     core, _ = _pausable_engine_core_proc()
     core.vllm_config = MagicMock()
+    core.vllm_config.model_config.checkpoint_release_weights = False
     core.model_executor.is_sleeping = False
     core.model_executor.collective_rpc.side_effect = RuntimeError("device lost")
     core.reject_new_requests = False

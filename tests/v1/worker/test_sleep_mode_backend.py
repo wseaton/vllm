@@ -39,7 +39,7 @@ def test_worker_drives_communicator_suspension(monkeypatch, enable_nccl_comm_sus
     calls: list[tuple[str, object]] = []
 
     class Backend:
-        def suspend(self, discardable=()) -> None:
+        def suspend(self, discardable=(), tags=None) -> None:
             calls.append(("backend.suspend", set(discardable)))
 
         def resume(self, tags: list[str] | None = None) -> None:
@@ -120,7 +120,7 @@ def test_third_party_backend_registration_and_resolution():
 class DummyBackend(SleepModeBackend):
     """A no-GPU backend used to exercise registration in CPU tests."""
 
-    def suspend(self, discardable=()) -> None:
+    def suspend(self, discardable=(), tags=None) -> None:
         pass
 
     def resume(self, tags: list[str] | None = None) -> None:
