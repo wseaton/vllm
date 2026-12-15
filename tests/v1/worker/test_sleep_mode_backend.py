@@ -33,6 +33,8 @@ def test_worker_drives_communicator_suspension(monkeypatch, enable_nccl_comm_sus
 
     from torch import nn
 
+    from vllm.config import ModelConfig, VllmConfig
+    from vllm.config.device import DeviceConfig
     from vllm.model_executor.model_loader.base_loader import bind_model_loader
     from vllm.v1.worker.gpu_worker import Worker
 
@@ -45,7 +47,14 @@ def test_worker_drives_communicator_suspension(monkeypatch, enable_nccl_comm_sus
         def resume(self, tags: list[str] | None = None) -> None:
             calls.append(("backend.resume", tuple(tags) if tags else None))
 
-    worker = object.__new__(Worker)
+    config = VllmConfig(
+        model_config=ModelConfig(
+            model="vllm/tiny-random-LlamaForCausalLM",
+            enable_nccl_comm_suspend=enable_nccl_comm_suspend,
+        ),
+        device_config=DeviceConfig(device="cuda"),
+    )
+    worker = Worker(config, local_rank=0, rank=0, distributed_init_method="env://")
     worker._sleep_mode_backend = Backend()
     model = nn.Module()
     bind_model_loader(
@@ -56,10 +65,6 @@ def test_worker_drives_communicator_suspension(monkeypatch, enable_nccl_comm_sus
         ),
     )
     worker.model_runner = SimpleNamespace(extensible_kv_cache=None, model=model)
-    worker.vllm_config = SimpleNamespace(
-        model_config=SimpleNamespace(enable_nccl_comm_suspend=enable_nccl_comm_suspend)
-    )
-
     monkeypatch.setattr("torch.accelerator.synchronize", lambda: None)
     monkeypatch.setattr("torch.accelerator.get_memory_info", lambda: (0, 0))
     monkeypatch.setattr(
