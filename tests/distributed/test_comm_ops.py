@@ -347,6 +347,7 @@ def test_cuda_communicator_checkpoints_flashinfer_workspaces(
     communicator.cpu_group = group
     communicator.fi_ar_comm = None
     communicator.all2all_manager = None
+    communicator.pynccl_comm = None
     communicator.checkpoint_prepare()
     communicator.checkpoint_restore()
 
