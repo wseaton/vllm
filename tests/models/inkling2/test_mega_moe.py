@@ -168,7 +168,8 @@ def test_mega_moe_graph_replays_padded_batch(dist_init, checkpoint):
     _assert_graph_replays(checkpoint, mega, 5)
 
 
-def test_mega_moe_dummy_nvfp4_scales(dist_init):
+@pytest.mark.parametrize("seed", [0, 1234, 42])
+def test_mega_moe_dummy_nvfp4_scales(dist_init, seed):
     """RDMA receiver preparation must produce valid NVFP4 scales and outputs."""
     from vllm.model_executor.model_loader.weight_utils import (
         initialize_single_dummy_weight,
@@ -190,7 +191,10 @@ def test_mega_moe_dummy_nvfp4_scales(dist_init):
     with set_current_vllm_config(vllm_config), torch.device("cuda"):
         moe = Inkling2MoE(config, "nvfp4", prefix="model.llm.layers.0.mlp")
         for name, param in moe.named_parameters():
-            initialize_single_dummy_weight(param, name=name)
+            initialize_single_dummy_weight(param, name=name, seed=seed)
+        for name in ("w13", "w2"):
+            scales = getattr(moe.experts, f"{name}_weight_scale").float()
+            assert torch.all(scales == 1)
         moe.experts.process_weights_after_loading()
         for name in ("w13", "w2"):
             amax, denominator = moe.experts.scales(name)
@@ -206,12 +210,17 @@ def test_mega_moe_dummy_nvfp4_scales(dist_init):
     not hasattr(_import_deep_gemm(), "bf16_nvfp4_mega_moe"),
     reason="DeepGEMM has no SM90 NVFP4 MegaMoE",
 )
-def test_mega_moe_direct_reload_in_place(dist_init, monkeypatch):
+@pytest.mark.parametrize("initial_dummy", [False, True])
+def test_mega_moe_direct_reload_in_place(dist_init, monkeypatch, initial_dummy):
     from vllm.model_executor.model_loader.reload.direct import (
         begin_direct_reload,
         finish_direct_reload,
     )
     from vllm.model_executor.model_loader.utils import process_weights_after_loading
+    from vllm.model_executor.model_loader.weight_utils import (
+        initialize_single_dummy_weight,
+    )
+    from vllm.models.inkling2.configs import Inkling2ModelConfig
 
     monkeypatch.setenv("VLLM_RELOAD_MODE", "auto")
     weights_a = _random_moe_weights("nvfp4")
@@ -229,14 +238,18 @@ def test_mega_moe_direct_reload_in_place(dist_init, monkeypatch):
     model_config = SimpleNamespace(word_embeddings_untied_by_checkpoint=False)
     device = torch.device("cuda")
 
-    def build(weights: dict[str, torch.Tensor]) -> Inkling2MoE:
+    def build(weights: dict[str, torch.Tensor] | None) -> Inkling2MoE:
         vllm_config = VllmConfig(
             kernel_config=KernelConfig(moe_backend="deep_gemm_mega_moe")
         )
         with set_current_vllm_config(vllm_config), torch.device(device):
-            moe = Inkling2MoE(MOE_CONFIG, "nvfp4", prefix="model.llm.layers.0.mlp")
+            config = Inkling2ModelConfig(**vars(MOE_CONFIG))
+            moe = Inkling2MoE(config, "nvfp4", prefix="model.llm.layers.0.mlp")
             for name, param in moe.named_parameters():
-                param.weight_loader(param, weights[name])
+                if weights is None:
+                    initialize_single_dummy_weight(param, name=name)
+                else:
+                    param.weight_loader(param, weights[name])
             process_weights_after_loading(moe, model_config, device)  # type: ignore[arg-type]
         return moe
 
@@ -250,7 +263,7 @@ def test_mega_moe_direct_reload_in_place(dist_init, monkeypatch):
             mega.w2_weight_scale_2,
         ]
 
-    moe = build(weights_a)
+    moe = build(None if initial_dummy else weights_a)
     mega = moe.experts.mega
     assert isinstance(mega, Inkling2MegaMoEExperts)
     before_ptrs = [t.data_ptr() for t in kernel_tensors(mega)]
@@ -264,18 +277,21 @@ def test_mega_moe_direct_reload_in_place(dist_init, monkeypatch):
     graph.replay()
     out_a = captured.clone()
 
-    begin_direct_reload(moe)
-    for name, param in moe.named_parameters():
-        param.weight_loader(param, weights_b[name])
-    finish_direct_reload(moe, model_config, device)  # type: ignore[arg-type]
+    for weights in (weights_b, weights_a):
+        begin_direct_reload(moe)
+        for name, param in moe.named_parameters():
+            param.weight_loader(param, weights[name])
+        finish_direct_reload(moe, model_config, device)  # type: ignore[arg-type]
 
-    assert moe.experts.mega is mega
-    assert [t.data_ptr() for t in kernel_tensors(mega)] == before_ptrs
+        assert moe.experts.mega is mega
+        assert [t.data_ptr() for t in kernel_tensors(mega)] == before_ptrs
 
-    graph.replay()
-    expected_b = build(weights_b)(x)
-    torch.testing.assert_close(captured, expected_b, atol=0, rtol=0)
-    assert (captured - out_a).abs().max().item() > 1e-2
+        graph.replay()
+        expected = build(weights)(x)
+        assert torch.isfinite(captured).all()
+        torch.testing.assert_close(captured, expected, atol=0, rtol=0)
+        if weights is weights_b:
+            assert (captured - out_a).abs().max().item() > 1e-2
 
 
 def _check_tensor_parallel(checkpoint) -> None:
