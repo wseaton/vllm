@@ -1203,49 +1203,59 @@ def test_pin_mmap_region_worker_slot_only_registers_own_slots(
         _cleanup_file(region.mmap_path)
 
 
-def _unmapped_registration_region(num_chunks, slot_size, num_workers):
-    """Describe a large region without allocating it; registration is mocked."""
-    region = object.__new__(SharedOffloadRegion)
-    region.rank = 1
-    region.num_chunks = num_chunks
-    region.page_size = PAGE_SIZE
-    region.cpu_page_size = slot_size
-    region._row_stride = num_workers * slot_size
-    region.total_size_bytes = region.num_chunks * region._row_stride
-    region._segments = [("unused", 0, region.total_size_bytes)]
-    region._base = SimpleNamespace(data_ptr=lambda: 0x100000)
-    region.pinned_addresses = []
-    region.is_pinned = False
-    return region
-
-
-@pytest.mark.parametrize(
-    "num_rows,slot_mib,own_slots",
-    [(2, 2, False), (2, 3, True), ((1 << 16) + 1, 3, True)],
-)
-def test_pin_mmap_region_selects_by_savings_not_row_count(
-    num_rows, slot_mib, own_slots
+@pytest.mark.parametrize("worker_slot_only", [False, True])
+def test_pin_mmap_region_bounds_live_registrations(
+    iid, host_register, worker_slot_only
 ):
-    """Small savings favor whole-region calls; large row counts do not disable slots."""
+    """A large region must fit the registrar budget even with a one-row chunk target."""
+    register, unregister = host_register
+    budget = 16_384
+    register.side_effect = lambda *_: register.call_count <= budget
+    with _region(
+        iid, num_chunks=budget + 1, num_workers=8, rank=1, populate=False
+    ) as region:
+        worker_module.pin_mmap_region(
+            region, worker_slot_only=worker_slot_only, max_chunk_bytes=PAGE_SIZE
+        )
+        assert region.is_pinned
+        ranges = [c.args for c in register.call_args_list]
+        assert len(ranges) <= budget
+        end = region.base_tensor.data_ptr()
+        for address, size in ranges:
+            assert address == end
+            assert size % (8 * PAGE_SIZE) == 0
+            end += size
+        assert end == region.base_tensor.data_ptr() + region.total_size_bytes
+    assert unregister.call_count == len(ranges)
+
+
+@pytest.mark.parametrize("slot_mib,own_slots", [(2, False), (3, True)])
+def test_pin_mmap_region_selects_small_layouts_by_savings(iid, slot_mib, own_slots):
+    """Small layouts retain slot pinning when the saved bytes justify it."""
     slot = slot_mib * 1024**2
-    region = _unmapped_registration_region(num_rows, slot, 2)
-    registrations = []
-
-    def register(ptr, size):
-        registrations.append((ptr, size))
-        return True
-
     runtime = MagicMock(spec=DeviceRuntime)
-    runtime.register_host.side_effect = register
-    region._registrar = runtime
-    worker_module.pin_mmap_region(region, worker_slot_only=True)
-
-    assert region.is_pinned
-    assert registrations == (
-        [(0x100000 + (2 * row + 1) * slot, slot) for row in range(num_rows)]
-        if own_slots
-        else [(0x100000, region.total_size_bytes)]
+    runtime.register_host.return_value = True
+    region = SharedOffloadRegion(
+        engine_id=iid,
+        num_chunks=2,
+        rank=1,
+        kv_bytes_per_chunk=2 * slot,
+        cpu_page_size=slot,
+        populate=False,
+        registrar=runtime,
     )
+    try:
+        worker_module.pin_mmap_region(region, worker_slot_only=True)
+        assert region.is_pinned
+        base = region.base_tensor.data_ptr()
+        assert runtime.register_host.call_args_list == (
+            [call(base + (2 * row + 1) * slot, slot) for row in range(2)]
+            if own_slots
+            else [call(base, region.total_size_bytes)]
+        )
+    finally:
+        region.cleanup()
+        _cleanup_file(region.mmap_path)
 
 
 def test_host_registration_reuses_cudart(monkeypatch):

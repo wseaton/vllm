@@ -174,6 +174,8 @@ def _canonical_block_sizes(
 
 # Bound registration size to avoid driver limits on large host allocations.
 MAX_HOST_REGISTER_CHUNK_BYTES = 64 * 1024**3
+# Leave headroom for other workers and CUDA allocations sharing driver resources.
+MAX_HOST_REGISTER_RANGES = 16_384
 # Amortize per-call overhead with the bytes not registered in each row.
 MIN_HOST_REGISTER_SAVED_BYTES = 3 * 1024**2
 
@@ -188,6 +190,8 @@ def pin_mmap_region(
     """Register row-aligned chunks or this worker's slots, rolling back on failure
     or when should_stop() turns true.
 
+    The range-count bound takes precedence over the chunk-size target.
+
     pace > 0 sleeps that multiple of each registration's duration after it:
     back-to-back registrations hold a CUDA driver lock that starves other
     threads' CUDA calls, which stalls serving while this runs in the background.
@@ -200,7 +204,11 @@ def pin_mmap_region(
     # driver's page rounding nor any single block transfer straddles two
     # registrations.
     max_chunk_bytes = max_chunk_bytes or MAX_HOST_REGISTER_CHUNK_BYTES
-    rows_per_chunk = max(max_chunk_bytes // region._row_stride, 1)
+    rows_per_chunk = max(
+        max_chunk_bytes // region._row_stride,
+        (region.num_chunks + MAX_HOST_REGISTER_RANGES - 1) // MAX_HOST_REGISTER_RANGES,
+        1,
+    )
     chunk_size = rows_per_chunk * region._row_stride
     ranges: Iterator[tuple[int, int]] = (
         (offset, min(chunk_size, total_size - offset))
@@ -208,7 +216,12 @@ def pin_mmap_region(
     )
     stride, slot, page = region._row_stride, region.cpu_page_size, region.page_size
     min_savings = max(page, MIN_HOST_REGISTER_SAVED_BYTES)
-    if worker_slot_only and region.rank is not None and stride - slot >= min_savings:
+    if (
+        worker_slot_only
+        and region.rank is not None
+        and stride - slot >= min_savings
+        and region.num_chunks <= MAX_HOST_REGISTER_RANGES
+    ):
         # Round each slot out to pages; the worker's next slot is a page away.
         ranges = region.iter_worker_slot_ranges()
     else:
@@ -217,6 +230,8 @@ def pin_mmap_region(
             if not worker_slot_only
             else "no worker rank"
             if region.rank is None
+            else f"more than {MAX_HOST_REGISTER_RANGES} slot registrations"
+            if region.num_chunks > MAX_HOST_REGISTER_RANGES
             else f"less than {min_savings} bytes saved per row"
         )
         logger.info(
