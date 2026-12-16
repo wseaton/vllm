@@ -130,14 +130,18 @@ class Inkling2Experts(nn.Module):
                 (n, k // group),
                 scale_dtype,
                 loader=self._load_block_scales,
+                dummy_value=1.0 if self.nvfp4 else None,
             )
             if self.nvfp4:
-                self._register(f"{name}_weight_amax", (), torch.float32)
+                self._register(
+                    f"{name}_weight_amax", (), torch.float32, dummy_value=1.0
+                )
                 self._register(
                     f"{name}_weight_outer_scale_denominator",
                     (1,),
                     torch.float32,
                     per_expert=False,
+                    dummy_value=1.0,
                 )
 
         start = self.ep_rank * self.num_experts
@@ -191,6 +195,7 @@ class Inkling2Experts(nn.Module):
         dtype: torch.dtype,
         per_expert: bool = True,
         loader=None,
+        dummy_value: float | None = None,
     ) -> None:
         if per_expert:
             shape = (self.num_experts, *shape)
@@ -198,6 +203,8 @@ class Inkling2Experts(nn.Module):
         if loader is None:
             loader = self._load_expert_shard if per_expert else self._load_full
         set_weight_attrs(param, {"weight_loader": loader})
+        if dummy_value is not None:
+            set_weight_attrs(param, {"dummy_weight_value": dummy_value})
         self.register_parameter(name, param)
 
     def _load_expert_shard(self, param: nn.Parameter, loaded: torch.Tensor) -> None:

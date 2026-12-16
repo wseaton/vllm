@@ -168,6 +168,40 @@ def test_mega_moe_graph_replays_padded_batch(dist_init, checkpoint):
     _assert_graph_replays(checkpoint, mega, 5)
 
 
+def test_mega_moe_dummy_nvfp4_scales(dist_init):
+    """RDMA receiver preparation must produce valid NVFP4 scales and outputs."""
+    from vllm.model_executor.model_loader.weight_utils import (
+        initialize_single_dummy_weight,
+    )
+    from vllm.models.inkling2.configs import Inkling2ModelConfig
+
+    config = Inkling2ModelConfig(
+        hidden_size=512,
+        intermediate_size=256,
+        n_routed_experts=16,
+        num_experts_per_tok=8,
+        n_shared_experts=0,
+        mlp_gate_softcap=4.0,
+        mlp_up_softcap=25.0,
+    )
+    vllm_config = VllmConfig(
+        kernel_config=KernelConfig(moe_backend="deep_gemm_mega_moe")
+    )
+    with set_current_vllm_config(vllm_config), torch.device("cuda"):
+        moe = Inkling2MoE(config, "nvfp4", prefix="model.llm.layers.0.mlp")
+        for name, param in moe.named_parameters():
+            initialize_single_dummy_weight(param, name=name)
+        moe.experts.process_weights_after_loading()
+        for name in ("w13", "w2"):
+            amax, denominator = moe.experts.scales(name)
+            assert torch.all(amax == 1)
+            assert torch.all(denominator == 1)
+        x = torch.ones(8, config.hidden_size, dtype=torch.bfloat16)
+        output = moe(x)
+        assert torch.isfinite(output).all()
+        torch.testing.assert_close(output, moe(x), atol=0, rtol=0)
+
+
 @pytest.mark.skipif(
     not hasattr(_import_deep_gemm(), "bf16_nvfp4_mega_moe"),
     reason="DeepGEMM has no SM90 NVFP4 MegaMoE",

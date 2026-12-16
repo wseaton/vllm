@@ -815,6 +815,7 @@ steps:
   - vllm/models/inkling2/nvidia/ops/moe_sm90_mega.py
   - vllm/models/inkling2/nvidia/moe.py
   - tests/models/inkling2/test_moe.py
+  - tests/models/inkling2/test_mega_moe.py
   working_dir: "/vllm-workspace/"
   commands:
     - python3 tools/check_wheel_deepgemm.py
@@ -826,6 +827,7 @@ steps:
     - pytest -v -s tests/model_executor/test_deep_gemm_warmup.py
     - pytest -v -s tests/kernels/moe/test_deep_gemm_mega_moe.py -k sm90_matches_reference
     - pytest -v -s tests/models/inkling2/test_moe.py::test_moe_reload_preserves_packed_weights_and_graph
+    - pytest -v -s tests/models/inkling2/test_mega_moe.py::test_mega_moe_dummy_nvfp4_scales
   mirror:
     amd:
       automatic_shard: true
